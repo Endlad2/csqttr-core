@@ -2,9 +2,9 @@ name: Build and Release Rust Client
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -292,83 +292,77 @@ jobs:
           path: ${{ env.WORKING_DIR }}/target/x86_64-pc-windows-msvc/release/client.exe
 
   # ============= MACOS =============
-  build-macos:
-    name: macOS
+  build-apple:
+    name: Apple binaries
     runs-on: macos-latest
     needs: [check]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           profile: minimal
-          targets: x86_64-apple-darwin
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-macos-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-macos-
-      - name: Replace tun.rs with Apple stub
+          targets: x86_64-apple-darwin,aarch64-apple-darwin,x86_64-apple-ios,aarch64-apple-ios
+      - name: Build universal macOS client
+        shell: bash
         run: |
-          cat > rust-client/tun.rs <<'EOF'
-          use anyhow::{Result, bail};
-          use std::fs::File;
-          use tokio_util::sync::CancellationToken;
-
-          /// Stub implementation of `FdReceiver`.
-          ///
-          /// The real implementation was removed; this version only exists so that the
-          /// crate keeps compiling. All methods return an error at runtime and perform
-          /// no socket / fd handling.
-          pub struct FdReceiver;
-
-          impl FdReceiver {
-              pub fn bind(_name: &str) -> Result<Self> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-
-              pub async fn receive(&self, _cancel: &CancellationToken) -> Result<File> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-          }
-
-          #[cfg(test)]
-          mod tests {
-              use super::FdReceiver;
-              use tokio_util::sync::CancellationToken;
-
-              #[test]
-              fn bind_is_a_stub() {
-                  assert!(FdReceiver::bind("stub-test").is_err());
-              }
-
-              #[tokio::test]
-              async fn receive_is_a_stub() {
-                  let receiver = FdReceiver;
-                  let cancel = CancellationToken::new();
-                  assert!(receiver.receive(&cancel).await.is_err());
-              }
-          }
-          EOF
-      - name: Build
-        run: cargo build --release --target x86_64-apple-darwin
-        working-directory: ${{ env.WORKING_DIR }}
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --target "$target" --bin client --manifest-path rust-client/Cargo.toml
+          done
+          mkdir -p dist/client-macos-universal dist/client-macos-x86_64
+          lipo -create rust-client/target/x86_64-apple-darwin/release/client \
+            rust-client/target/aarch64-apple-darwin/release/client \
+            -output dist/client-macos-universal/client
+          cp rust-client/target/x86_64-apple-darwin/release/client dist/client-macos-x86_64/client
+          lipo dist/client-macos-universal/client -verify_arch x86_64 arm64
+          chmod +x dist/client-macos-universal/client dist/client-macos-x86_64/client
+      - name: Build universal iOS static library
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86_64-apple-ios aarch64-apple-ios; do
+            cargo build --release --lib --target "$target" --manifest-path ios-core/Cargo.toml
+          done
+          mkdir -p ios-artifacts/universal
+          lipo -create ios-core/target/x86_64-apple-ios/release/libcsqttr_ios_core.a \
+            ios-core/target/aarch64-apple-ios/release/libcsqttr_ios_core.a \
+            -output ios-artifacts/universal/libcsqttr_ios_core.a
+          lipo ios-artifacts/universal/libcsqttr_ios_core.a -verify_arch x86_64 arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-macos-universal
+          path: dist/client-macos-universal/client
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
           name: client-macos-x86_64
-          path: ${{ env.WORKING_DIR }}/target/x86_64-apple-darwin/release/client
-
-  # ============= ANDROID (arm64-v8a) =============
+          path: dist/client-macos-x86_64/client
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcsqttr_ios_universal
+          path: ios-artifacts/universal/libcsqttr_ios_core.a
+          if-no-files-found: error
+  build-openwrt:
+    name: OpenWRT ${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    needs: [check]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [aarch64, x86_64, i386, armv7, armv5, mips, mipsel_24kc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build OpenWRT client
+        shell: bash
+        run: bash scripts/build-openwrt.sh "${{ matrix.abi }}" client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.abi }}
+          path: dist/openwrt/${{ matrix.abi }}/client
+          if-no-files-found: error
   build-android-arm64:
     name: Android arm64-v8a
     runs-on: ubuntu-latest
@@ -528,195 +522,6 @@ jobs:
   # Собираем ios-core НА ЕГО МЕСТЕ (csqttr-core/ios-core), без копирования в rust-client.
   # Patch-пути в ios-core/Cargo.toml (../rust-client/vendor/...) из ios-core/ резолвятся
   # в csqttr-core/rust-client/vendor/... — это правильно.
-  build-ios-simulator:
-    name: iOS Simulator (x86_64) - staticlib
-    runs-on: macos-latest
-    needs: [check]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          profile: minimal
-          targets: x86_64-apple-ios
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-ios-sim-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-ios-sim-
-      - name: Replace tun.rs with Apple stub
-        run: |
-          cat > rust-client/tun.rs <<'EOF'
-          use anyhow::{Result, bail};
-          use std::fs::File;
-          use tokio_util::sync::CancellationToken;
-
-          /// Stub implementation of `FdReceiver`.
-          ///
-          /// The real implementation was removed; this version only exists so that the
-          /// crate keeps compiling. All methods return an error at runtime and perform
-          /// no socket / fd handling.
-          pub struct FdReceiver;
-
-          impl FdReceiver {
-              pub fn bind(_name: &str) -> Result<Self> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-
-              pub async fn receive(&self, _cancel: &CancellationToken) -> Result<File> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-          }
-
-          #[cfg(test)]
-          mod tests {
-              use super::FdReceiver;
-              use tokio_util::sync::CancellationToken;
-
-              #[test]
-              fn bind_is_a_stub() {
-                  assert!(FdReceiver::bind("stub-test").is_err());
-              }
-
-              #[tokio::test]
-              async fn receive_is_a_stub() {
-                  let receiver = FdReceiver;
-                  let cancel = CancellationToken::new();
-                  assert!(receiver.receive(&cancel).await.is_err());
-              }
-          }
-          EOF
-      - name: Build for iOS Simulator
-        run: cargo build --release --target x86_64-apple-ios
-        working-directory: ${{ env.IOS_WORKING_DIR }}
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: libcsqttr_ios_simulator_x86_64
-          path: ${{ env.IOS_WORKING_DIR }}/target/x86_64-apple-ios/release/libcsqttr_ios_core.a
-
-  # ============= iOS DEVICE (aarch64) =============
-  build-ios-device:
-    name: iOS Device (aarch64) - staticlib
-    runs-on: macos-latest
-    needs: [check]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          profile: minimal
-          targets: aarch64-apple-ios
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-ios-dev-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-ios-dev-
-      - name: Replace tun.rs with Apple stub
-        run: |
-          cat > rust-client/tun.rs <<'EOF'
-          use anyhow::{Result, bail};
-          use std::fs::File;
-          use tokio_util::sync::CancellationToken;
-
-          /// Stub implementation of `FdReceiver`.
-          ///
-          /// The real implementation was removed; this version only exists so that the
-          /// crate keeps compiling. All methods return an error at runtime and perform
-          /// no socket / fd handling.
-          pub struct FdReceiver;
-
-          impl FdReceiver {
-              pub fn bind(_name: &str) -> Result<Self> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-
-              pub async fn receive(&self, _cancel: &CancellationToken) -> Result<File> {
-                  bail!("FdReceiver is a stub and has no logic")
-              }
-          }
-
-          #[cfg(test)]
-          mod tests {
-              use super::FdReceiver;
-              use tokio_util::sync::CancellationToken;
-
-              #[test]
-              fn bind_is_a_stub() {
-                  assert!(FdReceiver::bind("stub-test").is_err());
-              }
-
-              #[tokio::test]
-              async fn receive_is_a_stub() {
-                  let receiver = FdReceiver;
-                  let cancel = CancellationToken::new();
-                  assert!(receiver.receive(&cancel).await.is_err());
-              }
-          }
-          EOF
-      - name: Build for iOS Device
-        run: cargo build --release --target aarch64-apple-ios
-        working-directory: ${{ env.IOS_WORKING_DIR }}
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: libcsqttr_ios_device_aarch64
-          path: ${{ env.IOS_WORKING_DIR }}/target/aarch64-apple-ios/release/libcsqttr_ios_core.a
-
-  # ============= iOS UNIVERSAL (Fat Binary) =============
-  build-ios-universal:
-    name: iOS Universal (Fat Binary)
-    runs-on: macos-latest
-    needs: [build-ios-simulator, build-ios-device]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download simulator artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: libcsqttr_ios_simulator_x86_64
-          path: ios-artifacts/simulator
-
-      - name: Download device artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: libcsqttr_ios_device_aarch64
-          path: ios-artifacts/device
-
-      - name: Create universal binary
-        run: |
-          mkdir -p ios-artifacts/universal
-          lipo -create \
-            ios-artifacts/simulator/libcsqttr_ios_core.a \
-            ios-artifacts/device/libcsqttr_ios_core.a \
-            -output ios-artifacts/universal/libcsqttr_ios_core.a
-          file ios-artifacts/universal/libcsqttr_ios_core.a
-      - name: Upload universal artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: libcsqttr_ios_universal
-          path: ios-artifacts/universal/libcsqttr_ios_core.a
-
-  # ============= UPLOAD ASSETS TO RELEASE =============
   upload-assets:
     name: Upload Assets to Release
     runs-on: ubuntu-latest
@@ -726,11 +531,11 @@ jobs:
       - build-linux-armv7
       - build-linux-i686
       - build-windows
-      - build-macos
+      - build-apple
+      - build-openwrt
       - build-android-arm64
       - build-android-armv7
       - build-android-x86_64
-      - build-ios-universal
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout code
@@ -768,16 +573,17 @@ jobs:
           cp artifacts/client-linux-armv7/client release-assets/client-linux-armv7
           cp artifacts/client-linux-i686/client release-assets/client-linux-i686
           cp artifacts/client-windows-x86_64/client.exe release-assets/client-windows-x86_64.exe
+          cp artifacts/client-macos-universal/client release-assets/client-macos-universal
           cp artifacts/client-macos-x86_64/client release-assets/client-macos-x86_64
           cp artifacts/libcsqttr_ios_universal/libcsqttr_ios_core.a release-assets/libcsqttr_ios_core.a
           cp artifacts/android-arm64-v8a/libclient.so release-assets/libclient-android-arm64-v8a.so
           cp artifacts/android-armeabi-v7a/libclient.so release-assets/libclient-android-armeabi-v7a.so
           cp artifacts/android-x86_64/libclient.so release-assets/libclient-android-x86_64.so
-          chmod +x release-assets/client-linux-x86_64 || true
-          chmod +x release-assets/client-linux-arm64 || true
-          chmod +x release-assets/client-linux-armv7 || true
-          chmod +x release-assets/client-linux-i686 || true
-          chmod +x release-assets/client-macos-x86_64 || true
+          for abi in aarch64 x86_64 i386 armv7 armv5 mips mipsel_24kc; do
+            cp "artifacts/openwrt-$abi/client" "release-assets/client-openwrt-$abi"
+          done
+          chmod +x release-assets/client-linux-x86_64 release-assets/client-linux-arm64 release-assets/client-linux-armv7 release-assets/client-linux-i686
+          chmod +x release-assets/client-macos-universal release-assets/client-macos-x86_64 release-assets/client-openwrt-*
       - name: Upload assets to release
         uses: softprops/action-gh-release@v2
         with:
